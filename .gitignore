@@ -1,0 +1,34 @@
+# Virtual environment
+myenv/
+venv/
+.venv/
+
+# Environment variables & secrets (keep .env.example tracked)
+.env
+.env.local
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+
+# Local SQLite database & runtime state
+triagecare.db
+*.db
+*.sqlite
+data/gemini_quota.json
+
+# Large dataset & trained model (>100 MB exceeds GitHub's file limit)
+data/*.csv
+saved_models/xgboost_model.json
+# Uncomment the line below if you also want to ignore label_encoder.pkl:
+# saved_models/
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

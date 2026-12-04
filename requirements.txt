@@ -1,0 +1,14 @@
+fastapi
+uvicorn
+pydantic
+scikit-learn
+xgboost
+pandas
+numpy
+sentence-transformers
+sqlalchemy
+python-jose[cryptography]
+passlib[bcrypt]
+python-multipart
+joblib
+requests
