@@ -27,6 +27,9 @@ import json
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 OLLAMA_MODEL = "qwen2.5:7b"
 
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+
 app = FastAPI(title="TriageCare AI Engine")
 app.add_middleware(
     CORSMiddleware,
@@ -105,6 +108,7 @@ class TriageRequest(BaseModel):
     symptoms: SymptomData
     vitals: VitalsData
     medical_history: MedicalHistory
+    language: str = "en"
 
 @app.post("/triage")
 async def process_triage(
@@ -149,7 +153,73 @@ async def process_triage(
 
     top_diseases = result.get('top_diseases', [])
 
-    result['early_treatment_suggestions'] = await get_early_treatment_suggestions(top_diseases)
+    # --- Gemini localisation ---
+    chief_complaint = clinical_complaint
+    top_disease_names = [
+        d.get("name") or d.get("disease", "") if isinstance(d, dict) else str(d)
+        for d in top_diseases
+    ]
+    mts_level = result.get('mts_level')
+
+    target_lang = "Bahasa Melayu (Malay)" if req.language == "ms" else "English"
+
+    prompt = f"""
+You are a medical triage assistant in Malaysia.
+Patient Chief Complaint: "{chief_complaint}"
+Predicted Diseases (from ML model): {top_disease_names}
+MTS Level: {mts_level}
+MTS Zone Name: {result.get('mts_zone_name')}
+Recommended Healthcare: {result.get('recommended_healthcare')}
+
+Instructions:
+1. Respond ENTIRELY in {target_lang}.
+2. For each predicted disease, provide a clear, patient-friendly layman term ("layman_name") in {target_lang}.
+3. Provide concise early treatment suggestions for each disease in {target_lang}.
+4. Translate "recommended_healthcare" and "mts_zone_name" into {target_lang}.
+
+Return strict JSON:
+{{
+  "layman_diseases": [
+    {{"disease": "<original>", "layman_name": "<patient-friendly term in {target_lang}>"}}
+  ],
+  "mts_zone_name": "<translated zone name>",
+  "recommended_healthcare": "<translated facility>",
+  "early_treatment_suggestions": [
+    {{"disease": "<original> (<layman_name>)", "suggestion": "<advice in {target_lang}>"}}
+  ]
+}}
+"""
+    gemini_json = {}
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(
+                GEMINI_URL,
+                headers={"x-goog-api-key": os.getenv("GEMINI_API_KEY", "")},
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"responseMimeType": "application/json"}
+                }
+            )
+        response.raise_for_status()
+        gemini_json = json.loads(response.json()["candidates"][0]["content"]["parts"][0]["text"])
+
+        layman_map = {item["disease"].lower(): item["layman_name"] for item in gemini_json.get("layman_diseases", [])}
+        for d in top_diseases:
+            d["layman_name"] = layman_map.get(d["disease"].lower(), d["disease"])
+
+        for key in ("mts_zone_name", "recommended_healthcare"):
+            if gemini_json.get(key):
+                result[key] = gemini_json[key]
+    except Exception as e:
+        print(f"Gemini error: {e}")
+
+    result['early_treatment_suggestions'] = (
+        gemini_json.get("early_treatment_suggestions")
+        or await get_early_treatment_suggestions(top_diseases)
+    )
+
+    response_payload = result
+    response_payload["language"] = req.language
 
     # Attach translation metadata so the frontend can show what was translated
     result['translation'] = {
