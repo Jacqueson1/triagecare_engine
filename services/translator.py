@@ -25,6 +25,7 @@ Usage:
 
 import os
 import json
+import asyncio
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any
 import httpx
@@ -35,8 +36,8 @@ import httpx
 def _api_key() -> str:
     return os.getenv("GEMINI_API_KEY", "")
 
-# Using Gemini 3.8 Flash — fast, free tier, excellent at Malay & medical text.
-GEMINI_MODEL   = "gemini-3.8-flash"
+# Using Gemini 3.6 Flash — fast, free tier, excellent at Malay & medical text.
+GEMINI_MODEL   = "gemini-3.6-flash"
 GEMINI_URL     = (
     f"https://generativelanguage.googleapis.com/v1beta/models/"
     f"{GEMINI_MODEL}:generateContent?key={{api_key}}"
@@ -130,6 +131,23 @@ Respond ONLY with a JSON object in this exact format (no markdown, no extra text
 }}"""
 
 
+async def _post_with_retry(url: str, payload: dict) -> httpx.Response:
+    """POSTs to Gemini, retrying server errors and connection failures up to 3 times."""
+    for attempt in range(1, 4):
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                response = await client.post(url, json=payload)
+            if response.status_code < 500 or attempt == 3:
+                return response
+            print(f"[Translator] HTTP {response.status_code} (attempt {attempt}/3), retrying")
+        except httpx.TransportError as e:   # timeouts and connection errors
+            if attempt == 3:
+                raise
+            print(f"[Translator] {e!r} (attempt {attempt}/3), retrying")
+        await asyncio.sleep(2)
+    raise RuntimeError("Gemini call failed after 3 attempts")
+
+
 async def translate_to_clinical_english(chief_complaint: str) -> dict:
     """
     Translates a chief complaint to clinical English using Gemini.
@@ -173,8 +191,7 @@ async def translate_to_clinical_english(chief_complaint: str) -> dict:
     url = GEMINI_URL.format(api_key=_api_key())
 
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            response = await client.post(url, json=payload)
+        response = await _post_with_retry(url, payload)
 
         if response.status_code == 429:
             err_msg = "Gemini Free Tier Rate Limit Exceeded (HTTP 429)"

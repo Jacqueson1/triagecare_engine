@@ -5,6 +5,7 @@ from pydantic import BaseModel
 from typing import List, Optional, cast
 import os
 from dotenv import load_dotenv
+import asyncio
 
 load_dotenv()  # Reads GEMINI_API_KEY (and others) from .env
 
@@ -27,7 +28,7 @@ import json
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 OLLAMA_MODEL = "qwen2.5:7b"
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
 GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 
 app = FastAPI(title="TriageCare AI Engine")
@@ -110,6 +111,28 @@ class TriageRequest(BaseModel):
     medical_history: MedicalHistory
     language: str = "en"
 
+async def call_gemini(prompt: str) -> dict:
+    """Calls Gemini, retrying the same model up to 3 times."""
+    for attempt in range(1, 4):
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                response = await client.post(
+                    GEMINI_URL,
+                    headers={"x-goog-api-key": os.getenv("GEMINI_API_KEY", "")},
+                    json={
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {"responseMimeType": "application/json"}
+                    }
+                )
+            response.raise_for_status()
+            return json.loads(response.json()["candidates"][0]["content"]["parts"][0]["text"])
+        except Exception as e:
+            print(f"Gemini error (attempt {attempt}/3): {e!r}")
+            if attempt == 3 or (isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 429):
+                raise
+            await asyncio.sleep(2)
+    raise RuntimeError("Gemini call failed after 3 attempts")
+
 @app.post("/triage")
 async def process_triage(
     req: TriageRequest,
@@ -121,6 +144,9 @@ async def process_triage(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Triage AI engine is still initializing models. Please retry in 5 seconds."
         )
+
+    lang_code = "ms" if (req.language or "en").lower() == "ms" else "en"
+    target_lang = "Bahasa Melayu (Malay)" if lang_code == "ms" else "English"
 
     # --- Multilingual Translation ---
     # Translate the chief complaint to clinical English before feeding it into
@@ -153,37 +179,33 @@ async def process_triage(
 
     top_diseases = result.get('top_diseases', [])
 
-    # --- Gemini localisation ---
-    chief_complaint = clinical_complaint
+    # --- Gemini localisation (disease layman name & early treatment ONLY) ---
+    # MTS zone names, recommended healthcare, headings, and disclaimers are
+    # hardcoded in Flutter (MedicalLabels / AppLocale).
     top_disease_names = [
         d.get("name") or d.get("disease", "") if isinstance(d, dict) else str(d)
         for d in top_diseases
     ]
     mts_level = result.get('mts_level')
 
-    target_lang = "Bahasa Melayu (Malay)" if req.language == "ms" else "English"
-
     prompt = f"""
 You are a medical triage assistant in Malaysia.
-Patient Chief Complaint: "{chief_complaint}"
+Patient Chief Complaint: "{clinical_complaint}"
 Predicted Diseases (from ML model): {top_disease_names}
 MTS Level: {mts_level}
-MTS Zone Name: {result.get('mts_zone_name')}
-Recommended Healthcare: {result.get('recommended_healthcare')}
+Target Language: {target_lang} ({lang_code})
 
 Instructions:
 1. Respond ENTIRELY in {target_lang}.
 2. For each predicted disease, provide a clear, patient-friendly layman term ("layman_name") in {target_lang}.
-3. Provide concise early treatment suggestions for each disease in {target_lang}.
-4. Translate "recommended_healthcare" and "mts_zone_name" into {target_lang}.
+3. Provide concise, safe early treatment suggestions (no prescription medications or dosages) for each disease in {target_lang}.
+4. Do NOT translate or return UI labels, disclaimers, MTS zone names, or hospital/clinic names.
 
 Return strict JSON:
 {{
   "layman_diseases": [
     {{"disease": "<original>", "layman_name": "<patient-friendly term in {target_lang}>"}}
   ],
-  "mts_zone_name": "<translated zone name>",
-  "recommended_healthcare": "<translated facility>",
   "early_treatment_suggestions": [
     {{"disease": "<original> (<layman_name>)", "suggestion": "<advice in {target_lang}>"}}
   ]
@@ -191,35 +213,26 @@ Return strict JSON:
 """
     gemini_json = {}
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.post(
-                GEMINI_URL,
-                headers={"x-goog-api-key": os.getenv("GEMINI_API_KEY", "")},
-                json={
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"responseMimeType": "application/json"}
-                }
-            )
-        response.raise_for_status()
-        gemini_json = json.loads(response.json()["candidates"][0]["content"]["parts"][0]["text"])
+        gemini_json = await call_gemini(prompt)
 
-        layman_map = {item["disease"].lower(): item["layman_name"] for item in gemini_json.get("layman_diseases", [])}
+        layman_map = {
+            str(item.get("disease", "")).strip().lower(): item.get("layman_name", "")
+            for item in gemini_json.get("layman_diseases", [])
+            if isinstance(item, dict) and item.get("disease")
+        }
         for d in top_diseases:
-            d["layman_name"] = layman_map.get(d["disease"].lower(), d["disease"])
-
-        for key in ("mts_zone_name", "recommended_healthcare"):
-            if gemini_json.get(key):
-                result[key] = gemini_json[key]
+            if isinstance(d, dict):
+                key = str(d.get("disease") or d.get("name", "")).strip().lower()
+                d["layman_name"] = layman_map.get(key) or d.get("disease", "")
     except Exception as e:
-        print(f"Gemini error: {e}")
+        print(f"Gemini error: {e!r}")
 
     result['early_treatment_suggestions'] = (
         gemini_json.get("early_treatment_suggestions")
-        or await get_early_treatment_suggestions(top_diseases)
+        or await get_early_treatment_suggestions(top_diseases, lang_code)
     )
 
-    response_payload = result
-    response_payload["language"] = req.language
+    result["language"] = lang_code
 
     # Attach translation metadata so the frontend can show what was translated
     result['translation'] = {
@@ -273,7 +286,6 @@ def get_triage_history_detail(
         raise HTTPException(status_code=404, detail="Triage history record not found")
     return item
 
-    
 
 # --- Auth Endpoints ---
 
@@ -359,12 +371,14 @@ def delete_profile(user_id: int, db: Session = Depends(get_db), current_user: mo
         raise HTTPException(status_code=404, detail="Profile not found or access denied")
     return {"status": "success"}
 
-# ---Early Treatment Suggestion---
-async def get_early_treatment_suggestions(top_diseases: list) -> list:
+# --- Early Treatment Suggestion (Ollama Fallback) ---
+async def get_early_treatment_suggestions(top_diseases: list, language: str = "en") -> list:
     """
     Calls local Ollama (Qwen 2.5 7B) to generate plain-language early 
     treatment suggestions for the top 3 predicted diseases.
     """
+    lang_code = "ms" if (language or "en").lower() == "ms" else "en"
+
     # Extract only disease names
     disease_names = []
     for d in top_diseases:
@@ -372,14 +386,17 @@ async def get_early_treatment_suggestions(top_diseases: list) -> list:
             disease_names.append(d.get("name") or d.get("disease", ""))
         else:
             disease_names.append(str(d))
-    # Fallback in case Ollama is not running or takes too long
+
+    fallback_text = (
+        "Sila jumpa doktor di klinik terdekat untuk penilaian lanjut."
+        if lang_code == "ms"
+        else "Consult a physician at your nearest clinic for specific evaluation."
+    )
     fallback_suggestions = [
-        {
-            "disease": name,
-            "suggestion": "Consult a physician at your nearest clinic for specific evaluation."
-        }
+        {"disease": name, "suggestion": fallback_text}
         for name in disease_names
     ]
+
     prompt = f"""
 You are a medical triage assistant. For each of these potential conditions: {', '.join(disease_names)}.
 Provide simple, safe early care or next steps for each condition.
@@ -389,6 +406,7 @@ Strict Rules:
 3. ABSOLUTELY NO prescription medications or dosage recommendations. Mention only general supportive measures (e.g., rest, hydration, monitoring symptoms).
 4. Use plain, simple language at a 6th-grade reading level.
 5. Keep each suggestion concise (2-3 sentences per condition).
+6. Write every suggestion in {"Bahasa Melayu" if lang_code == "ms" else "English"}.
 Output format: Return ONLY a JSON object with a "suggestions" array like this:
 {{
   "suggestions": [
@@ -397,7 +415,7 @@ Output format: Return ONLY a JSON object with a "suggestions" array like this:
 }}
 """
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.post(
                 OLLAMA_URL,
                 json={
@@ -425,5 +443,5 @@ Output format: Return ONLY a JSON object with a "suggestions" array like this:
         return fallback_suggestions
     except Exception as e:
         # Graceful fallback if Ollama isn't started or timed out
-        print(f"Ollama error: {e}")
+        print(f"Ollama error: {e!r}")
         return fallback_suggestions
