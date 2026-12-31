@@ -6,14 +6,14 @@ from models.xgboost_classifier import DiseaseClassifier
 def main():
     print("=== TriageCare AI Engine Training Script ===")
     
-    # 1. Load Dataset (filter ultra-rare classes with < 5 samples)
+    # 1. Load Dataset (merge clinically indistinguishable pairs + filter classes with < 10 samples)
     base_dir = os.path.dirname(os.path.abspath(__file__))
     dataset_path = os.path.join(base_dir, 'data', 'Final_Augmented_dataset_Diseases_and_Symptoms.csv')
     if not os.path.exists(dataset_path):
         dataset_path = r'C:\Users\HP\Desktop\TRIAGECARE ASSETS\Final_Augmented_dataset_Diseases_and_Symptoms.csv'
         
     loader = DatasetLoader(dataset_path)
-    X, y = loader.load_and_preprocess(min_samples=5)
+    X, y = loader.load_and_preprocess(min_samples=10, merge_similar=True)
 
     # 2. Resample to balance minority (floor=30) and majority (cap=400) classes
     X_res, y_res = loader.resample_data(X, y, min_count=30, max_count=400, seed=42)

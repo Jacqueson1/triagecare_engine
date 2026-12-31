@@ -1,6 +1,50 @@
 import pandas as pd
 import numpy as np
 
+# Conservative clinical merge map for pairs that cannot be reliably separated
+# from binary symptom checkboxes alone (require lab, imaging, or visual exam)
+# plus ultra-rare anatomical open wound subtypes (< 10 samples each).
+DISEASE_MERGE_MAP = {
+    # GI: indistinguishable without stool/lab workup
+    "infectious gastroenteritis": "gastroenteritis",
+    "noninfectious gastroenteritis": "gastroenteritis",
+    # Biliary: indistinguishable without ultrasound
+    "cholecystitis": "gallbladder disorder",
+    "gallstone": "gallbladder disorder",
+    # Urinary: indistinguishable without urinalysis
+    "cystitis": "urinary / bladder disorder",
+    "temporary or benign blood in urine": "urinary / bladder disorder",
+    "bladder disorder": "urinary / bladder disorder",
+    # Dental: all route to dental care
+    "dental caries": "dental / tooth disorder",
+    "tooth abscess": "dental / tooth disorder",
+    "tooth disorder": "dental / tooth disorder",
+    "gum disease": "dental / tooth disorder",
+    # Dermatology: requires visual/dermatoscopy exam
+    "skin polyp": "benign skin lesion / skin disorder",
+    "seborrheic keratosis": "benign skin lesion / skin disorder",
+    "skin disorder": "benign skin lesion / skin disorder",
+    # Ophthalmology: requires slit-lamp exam
+    "dry eye of unknown cause": "ocular surface / corneal disorder",
+    "corneal disorder": "ocular surface / corneal disorder",
+    # Psychiatry: requires longitudinal history
+    "psychotic disorder": "psychotic spectrum disorder",
+    "schizophrenia": "psychotic spectrum disorder",
+    # Ultra-rare open wound anatomical subtypes (< 10 samples each)
+    "open wound of the back": "open wound",
+    "open wound of the finger": "open wound",
+    "open wound of the shoulder": "open wound",
+    "open wound of the hand": "open wound",
+    "open wound of the face": "open wound",
+    "open wound of the abdomen": "open wound",
+    "open wound of the jaw": "open wound",
+    "open wound of the cheek": "open wound",
+    "open wound due to trauma": "open wound",
+    "open wound of the chest": "open wound",
+    "open wound of the knee": "open wound",
+    "open wound of the head": "open wound",
+}
+
 class DatasetLoader:
     """
     Handles loading the large CSV dataset, extracting column names,
@@ -11,15 +55,22 @@ class DatasetLoader:
         self.feature_columns = []
         self.disease_classes = []
 
-    def load_and_preprocess(self, min_samples: int = 0):
+    def load_and_preprocess(self, min_samples: int = 0, merge_similar: bool = False):
         """
-        Loads the dataset, optionally filters out classes with fewer than `min_samples`
-        records, separates X (features) and y (target), and extracts the exact symptom
-        column names for the SymptomMapper.
+        Loads the dataset, optionally merges clinically indistinguishable disease
+        labels (`merge_similar=True`) and filters out classes with fewer than
+        `min_samples` records, separates X (features) and y (target), and extracts
+        the exact symptom column names for the SymptomMapper.
         Returns (X, y)
         """
         print(f"Loading dataset from {self.csv_path}...")
         df = pd.read_csv(self.csv_path)
+
+        if merge_similar:
+            before_classes = df['diseases'].nunique()
+            df['diseases'] = df['diseases'].replace(DISEASE_MERGE_MAP)
+            after_classes = df['diseases'].nunique()
+            print(f"Merged similar diseases: {before_classes} -> {after_classes} classes ({before_classes - after_classes} consolidated)")
 
         if min_samples and min_samples > 1:
             counts = df['diseases'].value_counts()
